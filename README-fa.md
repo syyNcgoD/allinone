@@ -90,24 +90,30 @@ https://YOUR-APP.vercel.app/api/bot?secret=مقدار-WEBHOOK_SECRET
 
 تمام! حالا در تلگرام یک لینک به بات بفرست.
 
-## cobalt چیست و چطور خودت راه بیندازی؟
+## cobalt چیست و چطور رایگان راه بیندازی؟
 
-cobalt موتور دانلود است (`github.com/imputnet/cobalt`). نمونه رسمی `api.cobalt.tools` محافظت‌شده است و اجازه استفاده به دیگر پروژه‌ها را نمی‌دهد — طبق مستندات خود cobalt باید **نمونه خودت را اجرا کنی**. ساده‌ترین راه‌ها:
+cobalt موتور دانلود است (`github.com/imputnet/cobalt`). نمونه رسمی `api.cobalt.tools` محافظت‌شده است و اجازه استفاده به دیگر پروژه‌ها را نمی‌دهد — طبق مستندات خود cobalt باید **نمونه خودت را اجرا کنی**. لیست‌های عمومی هم دیگر پایدار نیستند، پس بهترین راه رایگان، هاست کانتینری خودت است:
 
-**سرور مجازی (VPS) با Docker:**
+**Render (پیشنهادی — رایگان، بدون کارت بانکی):**
+1. [render.com](https://render.com) → Sign up (با گیت‌هاب)
+2. **New → Web Service** → تب **Existing Image** → آدرس: `ghcr.io/imputnet/cobalt:11`
+3. اسم بذار (مثلا `cobalt-bot`) و Instance Type را **Free** انتخاب کن
+4. بخش Environment → متغیر `API_URL` را بگذار: `https://cobalt-bot.onrender.com` (همان اسمی که دادی)
+5. Create → چند دقیقه deploy → بعد تست: باز کردن `https://cobalt-bot.onrender.com` باید JSON برگرداند
+6. در Vercel این را اضافه کن و Redeploy کن: `COBALT_URL=https://cobalt-bot.onrender.com`
+
+نکته: پلن Free بعد از ~۱۵ دقیقه بی‌کاری خواب می‌شود؛ درخواست اول ~۵۰ ثانیه طول می‌کشد (اگر اولین لینک خطا داد، دوباره بفرست). برای بیدار ماندن می‌شود یک پینگ خودکار هر ۱۰ دقیقه ست کرد.
+
+**Koyeb (جایگزین):** [koyeb.com](https://koyeb.com) → Create Service → Docker image → `ghcr.io/imputnet/cobalt:11` → Port: 9000 → متغیر `API_URL=https://<app-name>.koyeb.app`
+
+**سرور مجازی (VPS) با Docker (صددرصد پایدار، پولی):**
 ```bash
 docker run -d --name cobalt -p 9000:9000 \
   -e API_URL="https://cobalt.yourdomain.com" \
   ghcr.io/imputnet/cobalt:11
 ```
-بعد دامنه را به آن وصل کن و در Vercel بگذار: `COBALT_URL=https://cobalt.yourdomain.com`
 
-**روی سیستم خودت + تونل:**
-```bash
-docker run -d --name cobalt -p 9000:9000 -e API_URL="https://xxx.trycloudflare.com" ghcr.io/imputnet/cobalt:11
-cloudflared tunnel --url http://localhost:9000
-```
-(سیستم باید روشن بماند.)
+`COBALT_URL` در Vercel می‌تواند چند آدرس با کاما داشته باشد (مثلا نمونه Render و Koyeb با هم) — بات تا هر کدام جواب داد جلو می‌رود.
 
 بدون cobalt هم بات کار می‌کند: **اینستاگرام با حل‌کننده‌ی داخلی (snapsave) هیچ تنظیمی نمی‌خواهد** و همان‌جا روی Vercel اجرا می‌شود؛ فقط اسپاتیفای/یوتیوب به cobalt نیاز دارند. `IG_FALLBACK_API` (فایل PHP خودت) فقط به‌عنوان پشتیبانِ سوم استفاده می‌شود.
 
