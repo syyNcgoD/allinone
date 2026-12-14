@@ -1,0 +1,10 @@
+{
+  "name": "telegram-downloader-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram bot: Instagram reels via cobalt/PHP API, Spotify tracks via YouTube Music + cobalt. Zero dependencies, runs on Vercel as a webhook.",
+  "engines": {
+    "node": ">=20"
+  }
+}
