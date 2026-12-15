@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Telegram bot: Instagram reels via cobalt/PHP API, Spotify tracks via YouTube Music + cobalt. Zero dependencies, runs on Vercel as a webhook.",
+  "description": "Telegram bot: Spotify, SoundCloud, Instagram (100% serverless on Vercel, zero dependencies).",
   "engines": {
     "node": ">=20"
   }
