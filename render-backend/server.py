@@ -195,13 +195,19 @@ def pick_output_file(out_dir: Path) -> Path | None:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def run_audio_strategy(url: str, out_dir: Path, *, use_cookies: bool, player_clients: str | None, timeout_sec: int = 24) -> tuple[bool, str]:
+def run_audio_strategy(url: str, out_dir: Path, *, use_cookies: bool, player_clients: str | None, timeout_sec: int = 45) -> tuple[bool, str]:
+    # Always use www.youtube.com rather than music.youtube.com for better yt-dlp compatibility
+    url = url.replace("https://music.youtube.com/", "https://www.youtube.com/")
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--no-warnings",
         "--no-part",
         "--no-mtime",
+        "--socket-timeout",
+        "15",
+        "--concurrent-fragments",
+        "4",
         "--max-filesize",
         "45M",
         "--js-runtimes",
@@ -223,13 +229,13 @@ def run_audio_strategy(url: str, out_dir: Path, *, use_cookies: bool, player_cli
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        return False, "timeout"
+        return False, f"timeout after {timeout_sec}s"
 
     if res.returncode == 0:
         return True, ""
 
     err = (res.stderr or res.stdout or "").strip()
-    print(f"[yt-dlp] strategy(cookies={use_cookies}, clients={player_clients}) failed: {err[-350:]}")
+    print(f"[yt-dlp] strategy(cookies={use_cookies}, clients={player_clients}) failed: {err[-450:]}")
     return False, err
 
 
@@ -250,15 +256,16 @@ def convert_to_mp3_if_needed(file_path: Path) -> Path:
     return file_path
 
 
-def download_studio_audio(url: str, out_dir: Path) -> tuple[Path | None, str]:
+def download_studio_audio(url: str, out_dir: Path) -> tuple[Path | None, str, list[str]]:
     strategies = []
     if COOKIE_FILE_PATH:
-        strategies.append((True, None, 22))
-        strategies.append((True, "tv,web_embedded,mweb", 20))
-    strategies.append((False, "mweb,tv_simply,web_embedded", 18))
-    strategies.append((False, "android_vr", 15))
+        strategies.append((True, None, 42))
+        strategies.append((True, "tv,web_embedded,mweb", 35))
+    else:
+        strategies.append((False, "mweb,tv_simply,web_embedded", 35))
+        strategies.append((False, "android_vr", 25))
 
-    last_err = "unknown"
+    errors = []
     for use_cookies, clients, timeout_sec in strategies:
         shutil.rmtree(out_dir, ignore_errors=True)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -267,9 +274,10 @@ def download_studio_audio(url: str, out_dir: Path) -> tuple[Path | None, str]:
             f = pick_output_file(out_dir)
             if f:
                 f = convert_to_mp3_if_needed(f)
-                return f, ""
-        last_err = err or last_err
-    return None, last_err
+                return f, "", errors
+        short = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        errors.append(f"c={use_cookies}/{clients or 'default'}: {(short[-1] if short else err)[:140]}")
+    return None, (errors[0] if errors else "unknown"), errors
 
 
 def classify_error(err_text: str) -> str:
@@ -315,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {
                 "ok": True,
                 "engine": "yt-dlp+bgutil-pot+deno",
-                "version": "studio-2.0",
+                "version": "studio-2.1",
                 "startTime": str(START_TIME_MS),
                 "pot_ok": pot_healthy(),
                 "cookies_loaded": bool(COOKIE_FILE_PATH),
@@ -369,10 +377,13 @@ class Handler(BaseHTTPRequestHandler):
 
         token = secrets.token_urlsafe(18)
         out_dir = TMP_ROOT / f"dl_{token}"
-        out_file, err_text = download_studio_audio(url, out_dir)
+        out_file, err_text, all_errors = download_studio_audio(url, out_dir)
         if not out_file:
             shutil.rmtree(out_dir, ignore_errors=True)
-            return self.send_json(200, {"status": "error", "error": {"code": classify_error(err_text)}})
+            return self.send_json(200, {
+                "status": "error",
+                "error": {"code": classify_error(err_text), "details": all_errors},
+            })
 
         size = out_file.stat().st_size
         if size > MAX_BYTES:
