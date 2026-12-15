@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-OOM-safe studio-audio download backend for Render Free tier (512MB RAM, no Chromium).
-Powered by yt-dlp + Rust bgutil-pot + Deno (V8 memory-capped) + FFmpeg.
-
-Key Render Free safeguards:
-  - Single-slot semaphore: never runs two yt-dlp/deno processes concurrently (prevents 512MB OOM).
-  - Process-group SIGKILL on timeout: never leaves orphan deno/ffmpeg children leaking RAM.
-  - Native .m4a audio preference: avoids unnecessary FFmpeg CPU transcoding.
+Studio Audio Backend v3.0 (Render Free tier — 512MB RAM, no Chromium).
+Architecture:
+  - Async job queue (`POST /deliver` returns HTTP 202 in <0.2s -> zero Vercel 60s timeouts!).
+  - Single worker thread processes 1 yt-dlp/deno job at a time (zero 512MB OOM crashes!).
+  - Downloads native M4A (itag 140) directly -> zero unnecessary FFmpeg CPU transcoding!
+  - Uploads directly from Render to Telegram Bot API (`sendAudio` with cover art, title, artist, duration).
 """
 
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -18,6 +18,7 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,19 +28,19 @@ API_URL = os.environ.get("API_URL", "").rstrip("/")
 API_KEY = os.environ.get("API_KEY", "").strip()
 POT_PORT = 4416
 MAX_BYTES = 48 * 1024 * 1024
-TTL_SECONDS = 180
-TMP_ROOT = Path("/tmp/ytdlp_tunnels")
+TMP_ROOT = Path("/tmp/ytdlp_jobs")
+CACHE_DIR = Path("/tmp/ytdlp_cache")
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 START_TIME_MS = int(time.time() * 1000)
-TUNNELS: dict[str, dict] = {}
-TUNNELS_LOCK = threading.Lock()
-# Strict single concurrency so Deno + yt-dlp never exceed Render Free 512MB RAM
-DOWNLOAD_SEM = threading.Semaphore(1)
+JOB_QUEUE: queue.Queue[dict] = queue.Queue(maxsize=25)
+LAST_JOB: dict = {}
 
 COOKIE_FILE_PATH: str | None = None
 COOKIE_SOURCE: str = "none"
 COOKIE_COUNT: int = 0
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
 def write_netscape_cookies(raw_header: str) -> tuple[str | None, int]:
@@ -154,24 +155,10 @@ def pot_healthy() -> bool:
         return False
 
 
-def cleanup_loop() -> None:
-    while True:
-        now = time.time()
-        expired = []
-        with TUNNELS_LOCK:
-            for token, entry in list(TUNNELS.items()):
-                if now > entry["expires"]:
-                    expired.append(entry["dir"])
-                    del TUNNELS[token]
-        for d in expired:
-            shutil.rmtree(d, ignore_errors=True)
-        time.sleep(30)
-
-
-def safe_filename(name: str, fallback: str) -> str:
+def safe_filename(name: str, ext: str) -> str:
     clean = re.sub(r'[\\/:*?"<>|\r\n]+', " ", name or "").strip()
-    clean = re.sub(r"\s+", " ", clean)
-    return clean[:110] or fallback
+    clean = re.sub(r"\s+", " ", clean)[:90]
+    return f"{clean or 'audio'}.{ext}"
 
 
 def pick_output_file(out_dir: Path) -> Path | None:
@@ -185,14 +172,12 @@ def pick_output_file(out_dir: Path) -> Path | None:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def run_process_safely(cmd: list[str], timeout_sec: int, env: dict) -> tuple[int, str]:
-    """Run command in its own process group so timeout kills yt-dlp AND child deno/ffmpeg cleanly."""
+def run_process_safely(cmd: list[str], timeout_sec: int) -> tuple[int, str]:
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
         start_new_session=True,
     )
     try:
@@ -209,32 +194,33 @@ def run_process_safely(cmd: list[str], timeout_sec: int, env: dict) -> tuple[int
 
 def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
     url = url.replace("https://music.youtube.com/", "https://www.youtube.com/")
-    env = os.environ.copy()
-
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--no-warnings",
         "--no-part",
         "--no-mtime",
+        "--cache-dir",
+        str(CACHE_DIR),
         "--socket-timeout",
-        "15",
+        "20",
         "--max-filesize",
         "45M",
         "--js-runtimes",
         "deno",
         "--extractor-args",
         f"youtubepot-bgutilhttp:base_url=http://127.0.0.1:{POT_PORT}",
+        # itag 140 = native 128k AAC .m4a (instant, zero FFmpeg CPU overhead!)
         "-f",
-        "bestaudio[ext=m4a][filesize<45M]/bestaudio[ext=m4a]/bestaudio[filesize<45M]/bestaudio/best",
+        "140/bestaudio[ext=m4a]/bestaudio/best",
         "-o",
-        str(out_dir / "%(title).80s.%(ext)s"),
+        str(out_dir / "track.%(ext)s"),
     ]
     if COOKIE_FILE_PATH:
         cmd.extend(["--cookies", COOKIE_FILE_PATH])
     cmd.append(url)
 
-    code, err = run_process_safely(cmd, timeout_sec=40, env=env)
+    code, err = run_process_safely(cmd, timeout_sec=95)
     if code != 0:
         print(f"[yt-dlp] failed (code={code}): {err[-450:]}")
         return None, err
@@ -244,11 +230,10 @@ def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
         return None, "no output file"
 
     if f.suffix.lower() not in (".m4a", ".mp3"):
-        out_mp3 = f.with_suffix(".mp3")
+        out_mp3 = out_dir / "track.mp3"
         conv_code, _ = run_process_safely(
             ["ffmpeg", "-y", "-i", str(f), "-vn", "-b:a", "128k", str(out_mp3)],
-            timeout_sec=20,
-            env=env,
+            timeout_sec=45,
         )
         if conv_code == 0 and out_mp3.is_file():
             f.unlink(missing_ok=True)
@@ -257,18 +242,208 @@ def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
     return f, ""
 
 
-def classify_error(err_text: str) -> str:
-    low = err_text.lower()
-    if "larger than max-filesize" in low:
-        return "FILE_TOO_BIG:50:48"
+# ---------- Minimal Telegram Bot API Helpers (Zero External Deps) ----------
+
+def tg_json(bot_token: str, method: str, payload: dict) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/{method}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"[tg] {method} failed: {exc}")
+        return {"ok": False, "description": str(exc)}
+
+
+def tg_send_audio(
+    bot_token: str,
+    chat_id: int | str,
+    audio_bytes: bytes,
+    filename: str,
+    mime: str,
+    *,
+    title: str = "",
+    performer: str = "",
+    duration: int | None = None,
+    cover_bytes: bytes | None = None,
+) -> dict:
+    boundary = f"----TgBoundary{secrets.token_hex(12)}"
+    parts: list[bytes] = []
+
+    def add_field(name: str, val: str):
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'.encode("utf-8")
+        )
+
+    def add_file(name: str, fname: str, ctype: str, content: bytes):
+        safe_fn = fname.replace('"', "")
+        header = (
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="{name}"; filename="{safe_fn}"\r\n'
+            f'Content-Type: {ctype}\r\n\r\n'
+        ).encode("utf-8")
+        parts.append(header + content + b"\r\n")
+
+    add_field("chat_id", str(chat_id))
+    if title:
+        add_field("title", title)
+    if performer:
+        add_field("performer", performer)
+    if duration:
+        add_field("duration", str(int(duration)))
+
+    add_file("audio", filename, mime, audio_bytes)
+    if cover_bytes:
+        add_file("thumbnail", "cover.jpg", "image/jpeg", cover_bytes)
+
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/sendAudio",
+        data=body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        print(f"[tg] sendAudio HTTP {exc.code}: {err_body[:300]}")
+        return {"ok": False, "description": err_body[:200]}
+    except Exception as exc:
+        print(f"[tg] sendAudio error: {exc}")
+        return {"ok": False, "description": str(exc)}
+
+
+def fetch_cover(url: str | None) -> bytes | None:
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = r.read(4 * 1024 * 1024)
+            return data if data else None
+    except Exception:
+        return None
+
+
+def esc_html(val: str) -> str:
+    return str(val or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def format_fa_error(err: str) -> str:
+    low = err.lower()
     if "sign in to confirm" in low or "not a bot" in low:
-        return "error.api.youtube.login"
-    if "403" in low and "forbidden" in low:
-        return "error.api.youtube.forbidden"
+        return "⚠️ کوکی یوتیوب روی Render منقضی شده یا نیاز به بروزرسانی دارد (`YOUTUBE_COOKIE`)."
+    if "larger than max-filesize" in low or "too big" in low:
+        return "⚠️ حجم این فایل بیشتر از سقف ۴۸ مگابایت تلگرام است."
     if "timeout" in low:
-        return "timeout"
-    lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
-    return (lines[-1] if lines else "download error")[:160]
+        return "⚠️ دانلود این آهنگ بیش از حد طول کشید. لطفاً دوباره امتحان کن."
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+    short = lines[-1][:140] if lines else "download error"
+    return f"❌ دانلود نسخه استودیویی ناموفق بود.\n<code>{esc_html(short)}</code>"
+
+
+def process_delivery_job(job: dict) -> None:
+    global LAST_JOB
+    t0 = time.time()
+    bot_token = job["botToken"]
+    chat_id = job["chatId"]
+    status_msg_id = job.get("statusMsgId")
+    video_ids = job.get("videoIds") or ([job["videoId"]] if job.get("videoId") else [])
+    title = job.get("title") or "Audio"
+    artist = job.get("artist") or ""
+    duration = job.get("duration")
+    cover_url = job.get("coverUrl")
+
+    job_dir = TMP_ROOT / f"job_{secrets.token_hex(8)}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    out_file = None
+    last_err = "no video id"
+
+    try:
+        tg_json(bot_token, "sendChatAction", {"chat_id": chat_id, "action": "upload_voice"})
+
+        for vid in video_ids[:2]:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            f, err = run_audio_download(f"https://www.youtube.com/watch?v={vid}", job_dir)
+            if f:
+                out_file = f
+                break
+            last_err = err or last_err
+
+        if not out_file:
+            LAST_JOB = {"ok": False, "title": title, "elapsed_ms": int((time.time() - t0) * 1000), "error": last_err[-200:]}
+            msg = format_fa_error(last_err)
+            if status_msg_id:
+                tg_json(bot_token, "editMessageText", {"chat_id": chat_id, "message_id": status_msg_id, "text": msg, "parse_mode": "HTML"})
+            else:
+                tg_json(bot_token, "sendMessage", {"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+            return
+
+        audio_bytes = out_file.read_bytes()
+        if len(audio_bytes) > MAX_BYTES:
+            msg = f"⚠️ حجم فایل ({round(len(audio_bytes)/1024/1024)}MB) بیشتر از سقف ۴۸MB تلگرام است."
+            if status_msg_id:
+                tg_json(bot_token, "editMessageText", {"chat_id": chat_id, "message_id": status_msg_id, "text": msg, "parse_mode": "HTML"})
+            return
+
+        ext = out_file.suffix.lstrip(".").lower() or "m4a"
+        mime = "audio/mpeg" if ext == "mp3" else "audio/mp4"
+        filename = safe_filename(f"{artist} - {title}" if artist else title, ext)
+        cover_bytes = fetch_cover(cover_url)
+
+        res = tg_send_audio(
+            bot_token,
+            chat_id,
+            audio_bytes,
+            filename,
+            mime,
+            title=title,
+            performer=artist,
+            duration=duration,
+            cover_bytes=cover_bytes,
+        )
+        elapsed_ms = int((time.time() - t0) * 1000)
+        if res.get("ok"):
+            LAST_JOB = {"ok": True, "title": title, "ext": ext, "kb": round(len(audio_bytes) / 1024), "elapsed_ms": elapsed_ms}
+            if status_msg_id:
+                tg_json(bot_token, "deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+        else:
+            desc = res.get("description", "telegram upload failed")
+            LAST_JOB = {"ok": False, "title": title, "elapsed_ms": elapsed_ms, "error": desc}
+            if status_msg_id:
+                tg_json(bot_token, "editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": status_msg_id,
+                    "text": f"❌ خطا در ارسال به تلگرام:\n<code>{esc_html(desc)}</code>",
+                    "parse_mode": "HTML",
+                })
+    except Exception as exc:
+        print(f"[worker] crash: {exc}")
+        LAST_JOB = {"ok": False, "title": title, "elapsed_ms": int((time.time() - t0) * 1000), "error": str(exc)}
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def worker_loop() -> None:
+    while True:
+        job = JOB_QUEUE.get()
+        try:
+            process_delivery_job(job)
+        finally:
+            JOB_QUEUE.task_done()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -286,122 +461,50 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def public_base(self) -> str:
-        if API_URL:
-            return API_URL
-        proto = self.headers.get("X-Forwarded-Proto", "https")
-        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or f"localhost:{PORT}"
-        return f"{proto}://{host}"
-
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-
         if path in ("/", "/health"):
             return self.send_json(200, {
                 "ok": True,
                 "engine": "yt-dlp+bgutil-pot+deno",
-                "version": "studio-2.3",
+                "version": "studio-3.0",
                 "startTime": str(START_TIME_MS),
                 "pot_ok": pot_healthy(),
                 "cookies_loaded": bool(COOKIE_FILE_PATH),
                 "cookie_source": COOKIE_SOURCE,
                 "cookie_count": COOKIE_COUNT,
+                "queue_size": JOB_QUEUE.qsize(),
+                "last_job": LAST_JOB,
             })
-
-        if path.startswith("/tunnel/"):
-            token = path[len("/tunnel/"):].strip("/")
-            with TUNNELS_LOCK:
-                entry = TUNNELS.pop(token, None)
-            if not entry or not Path(entry["file"]).is_file():
-                return self.send_json(404, {"status": "error", "error": {"code": "tunnel expired"}})
-
-            file_path = Path(entry["file"])
-            try:
-                size = file_path.stat().st_size
-                self.send_response(200)
-                self.send_header("Content-Type", entry["mime"])
-                self.send_header("Content-Length", str(size))
-                fname = entry["filename"].encode("ascii", "ignore").decode("ascii") or f"audio.{entry['ext']}"
-                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                self.end_headers()
-                with file_path.open("rb") as f:
-                    while True:
-                        chunk = f.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-            except BrokenPipeError:
-                pass
-            finally:
-                shutil.rmtree(entry["dir"], ignore_errors=True)
-            return
-
-        self.send_json(404, {"status": "error", "error": {"code": "not found"}})
+        self.send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
         if API_KEY and self.headers.get("Authorization", "") != f"Api-Key {API_KEY}":
-            return self.send_json(401, {"status": "error", "error": {"code": "unauthorized"}})
+            return self.send_json(401, {"ok": False, "error": "unauthorized"})
 
+        path = self.path.split("?", 1)[0]
         try:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
         except Exception:
-            return self.send_json(400, {"status": "error", "error": {"code": "invalid json"}})
+            return self.send_json(400, {"ok": False, "error": "invalid json"})
 
-        url = str(body.get("url") or "").strip()
-        if not url or not url.startswith(("http://", "https://")):
-            return self.send_json(400, {"status": "error", "error": {"code": "invalid url"}})
+        if path == "/deliver":
+            if not body.get("botToken") or not body.get("chatId") or not (body.get("videoIds") or body.get("videoId")):
+                return self.send_json(400, {"ok": False, "error": "missing botToken/chatId/videoIds"})
+            try:
+                JOB_QUEUE.put_nowait(body)
+            except queue.Full:
+                return self.send_json(503, {"ok": False, "error": "queue full"})
+            return self.send_json(202, {"ok": True, "queued": JOB_QUEUE.qsize()})
 
-        token = secrets.token_urlsafe(18)
-        out_dir = TMP_ROOT / f"dl_{token}"
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        acquired = DOWNLOAD_SEM.acquire(timeout=20)
-        if not acquired:
-            shutil.rmtree(out_dir, ignore_errors=True)
-            return self.send_json(200, {"status": "error", "error": {"code": "server busy, retry"}})
-
-        try:
-            out_file, err_text = run_audio_download(url, out_dir)
-        finally:
-            DOWNLOAD_SEM.release()
-
-        if not out_file:
-            shutil.rmtree(out_dir, ignore_errors=True)
-            return self.send_json(200, {"status": "error", "error": {"code": classify_error(err_text)}})
-
-        size = out_file.stat().st_size
-        if size > MAX_BYTES:
-            shutil.rmtree(out_dir, ignore_errors=True)
-            return self.send_json(200, {"status": "error", "error": {"code": f"FILE_TOO_BIG:{round(size/1024/1024)}:48"}})
-
-        ext = out_file.suffix.lstrip(".").lower() or "m4a"
-        mime = "audio/mpeg" if ext == "mp3" else "audio/mp4"
-        filename = safe_filename(out_file.name, f"audio.{ext}")
-
-        with TUNNELS_LOCK:
-            TUNNELS[token] = {
-                "file": str(out_file),
-                "dir": str(out_dir),
-                "filename": filename,
-                "ext": ext,
-                "mime": mime,
-                "expires": time.time() + TTL_SECONDS,
-            }
-
-        return self.send_json(200, {
-            "status": "tunnel",
-            "url": f"{self.public_base()}/tunnel/{token}",
-            "filename": filename,
-            "ext": ext,
-            "mime": mime,
-        })
+        self.send_json(404, {"ok": False, "error": "use POST /deliver"})
 
 
 if __name__ == "__main__":
     COOKIE_FILE_PATH, COOKIE_SOURCE, COOKIE_COUNT = prepare_cookies()
     start_pot_server()
-    threading.Thread(target=cleanup_loop, daemon=True).start()
+    threading.Thread(target=worker_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[server] Studio audio backend v2.2 listening on 0.0.0.0:{PORT}")
+    print(f"[server] Studio audio backend v3.0 (async queue) listening on 0.0.0.0:{PORT}")
     server.serve_forever()
