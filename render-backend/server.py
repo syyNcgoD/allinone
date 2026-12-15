@@ -210,8 +210,6 @@ def run_process_safely(cmd: list[str], timeout_sec: int, env: dict) -> tuple[int
 def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
     url = url.replace("https://music.youtube.com/", "https://www.youtube.com/")
     env = os.environ.copy()
-    # Cap Deno V8 heap so it never OOM-kills Render Free 512MB container
-    env["DENO_V8_FLAGS"] = "--max-old-space-size=192"
 
     cmd = [
         "yt-dlp",
@@ -228,7 +226,7 @@ def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
         "--extractor-args",
         f"youtubepot-bgutilhttp:base_url=http://127.0.0.1:{POT_PORT}",
         "-f",
-        "bestaudio[ext=m4a][filesize<45M]/bestaudio[ext=m4a]/bestaudio[filesize<45M]/bestaudio",
+        "bestaudio[ext=m4a][filesize<45M]/bestaudio[ext=m4a]/bestaudio[filesize<45M]/bestaudio/best",
         "-o",
         str(out_dir / "%(title).80s.%(ext)s"),
     ]
@@ -302,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {
                 "ok": True,
                 "engine": "yt-dlp+bgutil-pot+deno",
-                "version": "studio-2.2",
+                "version": "studio-2.3",
                 "startTime": str(START_TIME_MS),
                 "pot_ok": pot_healthy(),
                 "cookies_loaded": bool(COOKIE_FILE_PATH),
