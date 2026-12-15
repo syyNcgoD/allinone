@@ -29,7 +29,7 @@ export default async function handler(req, res) {
     const hook = await tg('setWebhook', {
       url: `${origin}/api/bot`,
       secret_token: process.env.WEBHOOK_SECRET,
-      allowed_updates: ['message'],
+      allowed_updates: ['message', 'callback_query'],
       drop_pending_updates: true,
     });
     return res.status(200).json({

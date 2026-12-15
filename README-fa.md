@@ -1,129 +1,83 @@
-# 🤖 بات دانلودر تلگرام (اینستاگرام + اسپاتیفای + همه سرویس‌های cobalt)
+# 🤖 بات دانلودر تلگرام (اسپاتیفای + یوتیوب + اینستاگرام + cobalt)
 
-بات تلگرام `@allinondownloadermanibot` — بدون هیچ وابستگی (zero dependency) و آماده‌ی اجرا روی **Vercel** با **webhook**.
+بات تلگرام `@allinondownloadermanibot` — بدون هیچ وابستگی خارجی (zero dependency) و آماده‌ی اجرا روی **Vercel** با **webhook**.
 
-## ⚠️ اول از همه: توکن باتت لو رفته!
+## ⚠️ اول از همه: امنیت توکن
 
-توکن بات را در چت عمومی فرستادی. هر کسی این توکن را داشته باشد کنترل کامل بات را دارد.
-قبل از هر کاری در [@BotFather](https://t.me/BotFather) دستور `/revoke` را بزن، توکن جدید بگیر و در Vercel جایگزین کن.
-
-## معماری (چرا webhook و نه وب‌سوکت؟)
-
-Vercel در توابع serverless از **WebSocket و long-polling پشتیبانی نمی‌کند**، پس روش درست (و ارزان‌تر) برای بات تلگرام روی Vercel همین **webhook** است:
-
-```
-کاربر تلگرام → تلگرام (سرورهای تلگرام) → POST /api/bot روی Vercel → پاسخ
-```
-
-برای کم‌مصرف بودن:
-
-- **بدون وابستگی** — فقط Node.js خالص؛ cold start سریع، کمترین مصرف
-- **ارسال فایل با URL** — تلگرام خودش فایل را از لینک می‌گیرد (sendVideo با URL) و ترافیک از تابع Vercel عبور نمی‌کند؛ فقط اگر تلگرام نتوانست، فایل دانلود و مستقیم آپلود می‌شود
-- **اسپاتیفای بدون هیچ توکنی** — اطلاعات ترک از صفحه embed و کاور از oEmbed گرفته می‌شود (نه Spotify API، نه کوئرا، نه هزینه)
+اگر `BOT_TOKEN` را در چت فرستاده‌ای، در [@BotFather](https://t.me/BotFather) دستور `/revoke` را بزن، توکن جدید بگیر و در Vercel جایگزین کن.
 
 ## امکانات
 
 | ورودی کاربر | خروجی |
 |---|---|
-| لینک اینستاگرام (ریلز/پست/IGTV) | ویدیو mp4 (کاروسل → آلبوم) |
-| لینک ترک اسپاتیفای | mp3 با عنوان، هنرمند و کاور آلبوم |
-| یوتیوب، تیک‌تاک، توییتر و… | از طریق cobalt |
+| لینک ویدیو/شورتس یوتیوب | منوی شیشه‌ای انتخاب کیفیت (`360p` / `480p` / `720p` / `1080p`) یا `MP3 128k / 256k` |
+| لینک پلی‌لیست یوتیوب | لیست صفحه‌بندی‌شده ویدیوها با انتخاب کیفیت برای هرکدام |
+| لینک ترک اسپاتیفای | `MP3` با مچینگ دقیق YouTube Music (مشابه `spotDL`) + تگ `ID3v2.3` و کاور آلبوم داخل فایل |
+| لینک آلبوم / پلی‌لیست / آرتیست اسپاتیفای | لیست صفحه‌بندی‌شده آهنگ‌ها؛ با کلیک روی هر آهنگ، MP3 با کاور و تگ دانلود می‌شود |
+| `/music نام آهنگ` | جستجوی مستقیم در YouTube Music و دانلود MP3 با یک کلیک |
+| `/yt عبارت` | جستجوی ویدیو در یوتیوب و باز کردن منوی انتخاب کیفیت |
+| لینک اینستاگرام (ریلز/پست/کاروسل) | ویدیو mp4 یا آلبوم (cobalt → snapsave داخلی → PHP fallback) |
+| تیک‌تاک، توییتر/X، ساوندکلود، ردیت و… | از طریق cobalt |
 
 ## فایل‌ها
 
 ```
-api/bot.js        ← webhook تلگرام + راه‌اندازی خودکار (GET با secret)
-lib/handlers.js   ← منطق اصلی بات (پیام‌ها و مسیر هر نوع لینک)
-lib/instagram.js  ← تشخیص و حل لینک اینستاگرام (cobalt → PHP fallback)
-lib/spotify.js    ← متادیتای اسپاتیفای بدون توکن + جستجوی YouTube Music
-lib/cobalt.js     ← کلاینت cobalt
-lib/telegram.js   ← helperهای Bot API
-lib/http.js       ← دانلود با محدودیت حجم
+api/bot.js        ← webhook تلگرام (message + callback_query) + راه‌اندازی خودکار
+lib/handlers.js   ← منطق اصلی بات، دکمه‌های شیشه‌ای و پیام‌های وضعیت
+lib/youtube.js    ← پارس لینک یوتیوب، متادیتا، پلی‌لیست و جستجو
+lib/spotify.js    ← متادیتای ترک/آلبوم/پلی‌لیست/آرتیست بدون توکن + مچینگ هوشمند YouTube Music
+lib/id3.js        ← ثبت تگ ID3v2.3 (عنوان، خواننده، سال و کاور آلبوم) داخل فایل MP3
+lib/instagram.js  ← حل لینک اینستاگرام (cobalt → snapsave → PHP fallback)
+lib/snapsave.js   ← حل‌کننده داخلی اینستاگرام بدون نیاز به سرور جداگانه
+lib/cobalt.js     ← کلاینت cobalt با تایم‌اوت مناسب Render و failover چندسروره
+lib/telegram.js   ← helperهای Bot API (پیام، دکمه شیشه‌ای، ویرایش/حذف و آپلود فایل)
+lib/http.js       ← دانلود استریم با بررسی حجم قبل از دانلود و سقف ۴۸MB
 ```
 
-## مرحله ۱ — انتشار روی GitHub
-
-```bash
-cd "D:\Telegram downloader"
-git init
-git add .
-git commit -m "telegram downloader bot"
-git branch -M main
-git remote add origin https://github.com/<YOUR-USERNAME>/<REPO-NAME>.git
-git push -u origin main
-```
-
-(یا فایل‌ها را از طریق وب‌سایت GitHub آپلود کن. توجه: فایل `.env` به‌خاطر `.gitignore` هرگز commit نمی‌شود — توکن در کد نیست.)
-
-## مرحله ۲ — اتصال به Vercel
-
-1. [vercel.com](https://vercel.com) → **Add New → Project** → ریپوی GitHub را import کن (تنظیمات پیش‌فرض کافی است؛ build ندارد).
-2. در بخش **Environment Variables** این‌ها را اضافه کن:
+## متغیرهای محیطی روی Vercel
 
 | متغیر | الزامی | توضیح |
 |---|---|---|
 | `BOT_TOKEN` | ✅ | توکن بات از BotFather |
-| `WEBHOOK_SECRET` | ✅ | رشته تصادفی، مثلاً `whk_...` (در `.env` یکی تولید شده) |
-| `IG_FALLBACK_API` | ⬜ | آدرس `ig-reels.php` روی هاست خودت، مثل `https://yourdomain.com/ig-reels.php` |
-| `COBALT_URL` | ⬜ | آدرس نمونه cobalt خودت (برای یوتیوب/تیک‌تاک و کیفیت بهتر اینستاگرام) |
-| `COBALT_API_KEY` | ⬜ | فقط اگر cobalt خودت احراز هویت بخواهد |
-| `MAX_VIDEO_QUALITY` | ⬜ | پیش‌فرض `720` |
-| `IG_VIDEO_QUALITY` | ⬜ | پیش‌فرض `720` |
+| `WEBHOOK_SECRET` | ✅ | رشته تصادفی، مثلاً `whk_...` |
+| `COBALT_URL` | ✅ (برای یوتیوب/اسپاتیفای) | آدرس سرور cobalt (مثلاً `https://manicobalt.onrender.com`). چند آدرس با کاما هم پشتیبانی می‌شود |
+| `COBALT_API_KEY` | ⬜ | فقط اگر cobalt احراز هویت بخواهد |
+| `IG_FALLBACK_API` | ⬜ | آدرس `ig-reels.php` به‌عنوان پشتیبان سوم اینستاگرام |
+| `MAX_VIDEO_QUALITY` | ⬜ | کیفیت پیش‌فرض سایر سرویس‌ها (پیش‌فرض `720`) |
+| `IG_VIDEO_QUALITY` | ⬜ | کیفیت ویدیوی اینستاگرام (پیش‌فرض `720`) |
 
-3. **Deploy** را بزن.
+## فعال‌سازی / بروزرسانی Webhook (مهم!)
 
-⚠️ اگر IP ایران در Vercel باز نشد، فقط برای دیدن داشبورد از VPN استفاده کن؛ خود بات روی سرور خارجی اجرا می‌شود و به VPN نیاز ندارد.
-
-## مرحله ۳ — فعال‌سازی webhook (یک کلیک)
-
-در مرورگر این آدرس را باز کن (به‌جای `YOUR-APP` نام پروژه Vercel):
+بعد از دیپلوی این نسخه، حتماً **یک‌بار** این آدرس را در مرورگر باز کن تا `callback_query` (دکمه‌های شیشه‌ای) روی تلگرام فعال شود:
 
 ```
-https://YOUR-APP.vercel.app/api/bot?secret=مقدار-WEBHOOK_SECRET
+https://allinone-delta-one.vercel.app/api/bot?secret=مقدار-WEBHOOK_SECRET
 ```
 
-اگر همه‌چیز درست باشد این پاسخ را می‌بینی:
+اگر درست باشد پاسخ زیر برمی‌گردد:
 
 ```json
-{"ok":true,"bot":"@allinondownloadermanibot","webhook":"https://YOUR-APP.vercel.app/api/bot"}
+{"ok":true,"bot":"@allinondownloadermanibot","webhook":"https://allinone-delta-one.vercel.app/api/bot","detail":null}
 ```
 
-تمام! حالا در تلگرام یک لینک به بات بفرست.
+## رفع خطای `error.api.youtube.login` روی Render (خیلی مهم!)
 
-## cobalt چیست و چطور رایگان راه بیندازی؟
+یوتیوب روی IPهای دیتاسنتر (مثل Render) برای بیشتر موزیک‌ها و ویدیوها درخواست تأیید ربات می‌دهد و Cobalt خطای `error.api.youtube.login` برمی‌گرداند. برای حل دائمی و رایگان روی Render:
 
-cobalt موتور دانلود است (`github.com/imputnet/cobalt`). نمونه رسمی `api.cobalt.tools` محافظت‌شده است و اجازه استفاده به دیگر پروژه‌ها را نمی‌دهد — طبق مستندات خود cobalt باید **نمونه خودت را اجرا کنی**. لیست‌های عمومی هم دیگر پایدار نیستند، پس بهترین راه رایگان، هاست کانتینری خودت است:
-
-**Render (پیشنهادی — رایگان، بدون کارت بانکی):**
-1. [render.com](https://render.com) → Sign up (با گیت‌هاب)
-2. **New → Web Service** → تب **Existing Image** → آدرس: `ghcr.io/imputnet/cobalt:11`
-3. اسم بذار (مثلا `cobalt-bot`) و Instance Type را **Free** انتخاب کن
-4. بخش Environment → متغیر `API_URL` را بگذار: `https://cobalt-bot.onrender.com` (همان اسمی که دادی)
-5. Create → چند دقیقه deploy → بعد تست: باز کردن `https://cobalt-bot.onrender.com` باید JSON برگرداند
-6. در Vercel این را اضافه کن و Redeploy کن: `COBALT_URL=https://cobalt-bot.onrender.com`
-
-نکته: پلن Free بعد از ~۱۵ دقیقه بی‌کاری خواب می‌شود؛ درخواست اول ~۵۰ ثانیه طول می‌کشد (اگر اولین لینک خطا داد، دوباره بفرست). برای بیدار ماندن می‌شود یک پینگ خودکار هر ۱۰ دقیقه ست کرد.
-
-**Koyeb (جایگزین):** [koyeb.com](https://koyeb.com) → Create Service → Docker image → `ghcr.io/imputnet/cobalt:11` → Port: 9000 → متغیر `API_URL=https://<app-name>.koyeb.app`
-
-**سرور مجازی (VPS) با Docker (صددرصد پایدار، پولی):**
-```bash
-docker run -d --name cobalt -p 9000:9000 \
-  -e API_URL="https://cobalt.yourdomain.com" \
-  ghcr.io/imputnet/cobalt:11
-```
-
-`COBALT_URL` در Vercel می‌تواند چند آدرس با کاما داشته باشد (مثلا نمونه Render و Koyeb با هم) — بات تا هر کدام جواب داد جلو می‌رود.
-
-بدون cobalt هم بات کار می‌کند: **اینستاگرام با حل‌کننده‌ی داخلی (snapsave) هیچ تنظیمی نمی‌خواهد** و همان‌جا روی Vercel اجرا می‌شود؛ فقط اسپاتیفای/یوتیوب به cobalt نیاز دارند. `IG_FALLBACK_API` (فایل PHP خودت) فقط به‌عنوان پشتیبانِ سوم استفاده می‌شود.
-
-## چرا spotDL مستقیم استفاده نشد؟
-
-spotDL یک ابزار خط فرمان پایتون است (به yt-dlp و ffmpeg وابسته است) و روی توابع serverless Vercel اجرا نمی‌شود. همین pipeline معادل سبک آن است: متادیتای اسپاتیفای → جستجوی YouTube Music → گرفتن صوت mp3 با cobalt.
+1. در [render.com](https://render.com) یک سرویس جدید بساز:
+   - **New → Web Service** → تب **Existing Image**
+   - آدرس ایمیج: `ghcr.io/imputnet/yt-session-generator:webserver`
+   - یک اسم بگذار (مثلاً `mani-yt-session`) و پلن **Free** را انتخاب کن → **Create**.
+   - منتظر بمان تا دیپلوی شود و آدرس آن را کپی کن (مثلاً `https://mani-yt-session.onrender.com`).
+2. وارد تنظیمات سرویس `manicobalt` روی Render شو → بخش **Environment**:
+   - متغیر زیر را اضافه کن و **Save Changes** بزن:
+     ```
+     YOUTUBE_SESSION_SERVER=https://mani-yt-session.onrender.com
+     ```
+3. (اختیاری) برای این که پلن رایگان Render بعد از ۱۵ دقیقه نخوابد، روی یک سرویس رایگان مثل [cron-job.org](https://cron-job.org) یا UptimeRobot هر ۱۰ دقیقه یک درخواست `GET` به هر دو آدرس `https://manicobalt.onrender.com/` و `https://mani-yt-session.onrender.com/` بفرست.
 
 ## محدودیت‌ها
 
-- ارسال با URL تلگرام: سقف ۲۰MB — بالاتر خود بات دانلود و آپلود می‌کند (سقف ۴۸MB)
-- تابع Vercel حداکثر ۶۰ ثانیه (پست‌های خیلی سنگین ممکن است رد شوند)
-- پلی‌لیست/آلبوم اسپاتیفای پشتیبانی نمی‌شود (ترک تکی بفرست)
-- استوری اینستاگرام (نیاز به لاگین) پشتیبانی نمی‌شود
+- حداکثر حجم آپلود بات تلگرام: حدود ۴۸ مگابایت (اگر ویدیوی 1080p یا 720p بزرگ‌تر بود، از منو `360p` / `480p` یا `MP3` را انتخاب کن)
+- حداکثر زمان اجرای هر درخواست روی Vercel: ۶۰ ثانیه
+- استوری خصوصی اینستاگرام پشتیبانی نمی‌شود
