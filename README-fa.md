@@ -60,21 +60,23 @@ https://allinone-delta-one.vercel.app/api/bot?secret=مقدار-WEBHOOK_SECRET
 {"ok":true,"bot":"@allinondownloadermanibot","webhook":"https://allinone-delta-one.vercel.app/api/bot","detail":null}
 ```
 
-## رفع خطای `error.api.youtube.login` روی Render (خیلی مهم!)
+## موتور دانلود `yt-dlp + bgutil-pot` روی Render (پیشنهادی برای یوتیوب و اسپاتیفای)
 
-یوتیوب روی IPهای دیتاسنتر (مثل Render) برای بیشتر موزیک‌ها و ویدیوها درخواست تأیید ربات می‌دهد و Cobalt خطای `error.api.youtube.login` برمی‌گرداند. برای حل دائمی و رایگان روی Render:
+Cobalt v11 از `youtubei.js` استفاده می‌کند که روی IPهای ابری Render اغلب با خطاهای `youtube.login` یا `youtube.api_error` مواجه می‌شود. داخل همین ریپو یک بک‌اند سبک و سازگار با پروتکل Cobalt در پوشه `render-backend/` آماده شده که از **`yt-dlp` + `bgutil-pot` (نسخه Rust بدون Chromium با مصرف رم ~15MB) + `Deno` + `FFmpeg`** استفاده می‌کند:
 
-1. در [render.com](https://render.com) یک سرویس جدید بساز:
-   - **New → Web Service** → تب **Existing Image**
-   - آدرس ایمیج: `ghcr.io/imputnet/yt-session-generator:webserver`
-   - یک اسم بگذار (مثلاً `mani-yt-session`) و پلن **Free** را انتخاب کن → **Create**.
-   - منتظر بمان تا دیپلوی شود و آدرس آن را کپی کن (مثلاً `https://mani-yt-session.onrender.com`).
-2. وارد تنظیمات سرویس `manicobalt` روی Render شو → بخش **Environment**:
-   - متغیر زیر را اضافه کن و **Save Changes** بزن:
-     ```
-     YOUTUBE_SESSION_SERVER=https://mani-yt-session.onrender.com
-     ```
-3. (اختیاری) برای این که پلن رایگان Render بعد از ۱۵ دقیقه نخوابد، روی یک سرویس رایگان مثل [cron-job.org](https://cron-job.org) یا UptimeRobot هر ۱۰ دقیقه یک درخواست `GET` به هر دو آدرس `https://manicobalt.onrender.com/` و `https://mani-yt-session.onrender.com/` بفرست.
+1. در [render.com](https://render.com) → **New → Web Service** → **Build and deploy from a Git repository** → ریپوی **`syyNcgoD/allinone`** را انتخاب کن.
+2. این تنظیمات را بگذار:
+   - **Name**: مثلاً `mani-ytdlp`
+   - **Root Directory**: `render-backend`
+   - **Language / Runtime**: `Docker`
+   - **Instance Type**: `Free`
+3. (اختیاری — اگر بدون کوکی یوتیوب خطای login داد) در بخش **Secret Files** همان فایل `cookies.json` (یا `cookies.txt` به فرمت Netscape) را بگذار؛ سرور به‌صورت خودکار آن را می‌خواند.
+4. **Create Web Service** را بزن. وقتی Live شد، باز کردن `https://mani-ytdlp.onrender.com/` باید `"pot_ok": true` برگرداند.
+5. در Vercel متغیر `COBALT_URL` را به این شکل تنظیم کن (و Redeploy بزن):
+   ```
+   COBALT_URL=https://mani-ytdlp.onrender.com,https://manicobalt.onrender.com
+   ```
+   *(برای بیدار نگه داشتن پلن رایگان Render، می‌توانی روی [cron-job.org](https://cron-job.org) هر ۱۰ دقیقه یک درخواست `GET` به `https://mani-ytdlp.onrender.com/` بفرستی.)*
 
 ## محدودیت‌ها
 
