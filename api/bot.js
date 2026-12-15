@@ -32,6 +32,15 @@ export default async function handler(req, res) {
       allowed_updates: ['message', 'callback_query'],
       drop_pending_updates: true,
     });
+    await tg('setMyCommands', {
+      commands: [
+        { command: 'start', description: '🏠 منوی اصلی' },
+        { command: 'music', description: '🎵 جستجوی آهنگ (ترک)' },
+        { command: 'album', description: '💿 جستجوی آلبوم' },
+        { command: 'new', description: '🔥 آهنگ‌های جدید و ترند' },
+        { command: 'help', description: 'ℹ️ راهنما' },
+      ],
+    });
     return res.status(200).json({
       ok: hook.ok,
       bot: `@${me.result?.username}`,
