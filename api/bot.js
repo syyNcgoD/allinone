@@ -35,9 +35,10 @@ export default async function handler(req, res) {
     await tg('setMyCommands', {
       commands: [
         { command: 'start', description: '🏠 منوی اصلی' },
-        { command: 'music', description: '🎵 جستجوی آهنگ (ترک)' },
-        { command: 'album', description: '💿 جستجوی آلبوم' },
+        { command: 'music', description: '🎵 جستجوی آهنگ رسمی' },
+        { command: 'album', description: '💿 جستجوی آلبوم رسمی' },
         { command: 'new', description: '🔥 آهنگ‌های جدید و ترند' },
+        { command: 'sc', description: '🟠 جستجوی جداگانه ساندکلاد' },
         { command: 'help', description: 'ℹ️ راهنما' },
       ],
     });
