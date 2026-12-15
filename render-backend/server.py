@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
 """
-Lightweight studio-audio download backend for Render Free tier (512MB RAM, no Chromium).
-Powered by yt-dlp + Rust bgutil-pot + Deno + FFmpeg.
+OOM-safe studio-audio download backend for Render Free tier (512MB RAM, no Chromium).
+Powered by yt-dlp + Rust bgutil-pot + Deno (V8 memory-capped) + FFmpeg.
 
-Supports loading YouTube cookies from ANY of:
-  1) Env var YOUTUBE_COOKIE (raw cookie header string — easiest!)
-  2) Secret File /etc/secrets/cookies.txt (Netscape format)
-  3) Secret File /etc/secrets/cookies.json (Cobalt JSON or raw cookie text)
-
-Endpoints:
-  GET  /                    -> health & diagnostics
-  POST /                    -> Cobalt-compatible { url, downloadMode, audioFormat, audioBitrate }
-                               returns { status: "tunnel", url, filename, ext, mime }
-  GET  /tunnel/<token>      -> streams downloaded audio with exact Content-Length, then cleans up
+Key Render Free safeguards:
+  - Single-slot semaphore: never runs two yt-dlp/deno processes concurrently (prevents 512MB OOM).
+  - Process-group SIGKILL on timeout: never leaves orphan deno/ffmpeg children leaking RAM.
+  - Native .m4a audio preference: avoids unnecessary FFmpeg CPU transcoding.
 """
 
 import json
@@ -20,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -39,6 +34,9 @@ TMP_ROOT.mkdir(parents=True, exist_ok=True)
 START_TIME_MS = int(time.time() * 1000)
 TUNNELS: dict[str, dict] = {}
 TUNNELS_LOCK = threading.Lock()
+# Strict single concurrency so Deno + yt-dlp never exceed Render Free 512MB RAM
+DOWNLOAD_SEM = threading.Semaphore(1)
+
 COOKIE_FILE_PATH: str | None = None
 COOKIE_SOURCE: str = "none"
 COOKIE_COUNT: int = 0
@@ -68,10 +66,8 @@ def write_netscape_cookies(raw_header: str) -> tuple[str | None, int]:
 
 
 def prepare_cookies() -> tuple[str | None, str, int]:
-    # 1) Plain env var YOUTUBE_COOKIE (easiest on Render!)
     env_cookie = os.environ.get("YOUTUBE_COOKIE", "").strip()
     if env_cookie:
-        # Handle if user accidentally pasted JSON into YOUTUBE_COOKIE
         if env_cookie.startswith("{"):
             try:
                 parsed = json.loads(env_cookie)
@@ -84,7 +80,6 @@ def prepare_cookies() -> tuple[str | None, str, int]:
             print(f"[cookies] Loaded {count} cookies from env YOUTUBE_COOKIE")
             return path, "env:YOUTUBE_COOKIE", count
 
-    # 2) Netscape cookies.txt Secret File
     for candidate in [
         os.environ.get("COOKIES_TXT_PATH", ""),
         "/etc/secrets/cookies.txt",
@@ -96,13 +91,10 @@ def prepare_cookies() -> tuple[str | None, str, int]:
                 cnt = sum(1 for ln in txt.splitlines() if ln and not ln.startswith("#"))
                 print(f"[cookies] Using Netscape file {candidate} ({cnt} lines)")
                 return candidate, f"file:{candidate}", cnt
-            # If user put raw header inside cookies.txt, convert it too!
             path, count = write_netscape_cookies(txt)
             if path:
-                print(f"[cookies] Converted raw header in {candidate} ({count} cookies)")
                 return path, f"raw:{candidate}", count
 
-    # 3) Cobalt-style cookies.json Secret File (tolerates broken/missing quotes too!)
     for candidate in [
         os.environ.get("COOKIE_PATH", ""),
         "/etc/secrets/cookies.json",
@@ -117,16 +109,14 @@ def prepare_cookies() -> tuple[str | None, str, int]:
             if isinstance(data, dict) and isinstance(data.get("youtube"), list) and data["youtube"]:
                 header = str(data["youtube"][0]).strip()
         except Exception:
-            # Fallback: extract cookie pairs even if JSON quotes were missing
             m = re.search(r"\[([\s\S]+)\]", raw)
             header = m.group(1).strip().strip('"').strip("'") if m else raw
         if header:
             path, count = write_netscape_cookies(header)
             if path:
-                print(f"[cookies] Loaded {count} cookies from {candidate}")
                 return path, f"json:{candidate}", count
 
-    print("[cookies] No cookies configured (running with bgutil-pot only)")
+    print("[cookies] No cookies configured")
     return None, "none", 0
 
 
@@ -195,9 +185,34 @@ def pick_output_file(out_dir: Path) -> Path | None:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def run_audio_strategy(url: str, out_dir: Path, *, use_cookies: bool, player_clients: str | None, timeout_sec: int = 45) -> tuple[bool, str]:
-    # Always use www.youtube.com rather than music.youtube.com for better yt-dlp compatibility
+def run_process_safely(cmd: list[str], timeout_sec: int, env: dict) -> tuple[int, str]:
+    """Run command in its own process group so timeout kills yt-dlp AND child deno/ffmpeg cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, (err or out or "").strip()
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            proc.kill()
+        proc.communicate()
+        return -1, f"timeout after {timeout_sec}s"
+
+
+def run_audio_download(url: str, out_dir: Path) -> tuple[Path | None, str]:
     url = url.replace("https://music.youtube.com/", "https://www.youtube.com/")
+    env = os.environ.copy()
+    # Cap Deno V8 heap so it never OOM-kills Render Free 512MB container
+    env["DENO_V8_FLAGS"] = "--max-old-space-size=192"
+
     cmd = [
         "yt-dlp",
         "--no-playlist",
@@ -206,78 +221,42 @@ def run_audio_strategy(url: str, out_dir: Path, *, use_cookies: bool, player_cli
         "--no-mtime",
         "--socket-timeout",
         "15",
-        "--concurrent-fragments",
-        "4",
         "--max-filesize",
         "45M",
         "--js-runtimes",
         "deno",
         "--extractor-args",
         f"youtubepot-bgutilhttp:base_url=http://127.0.0.1:{POT_PORT}",
-        # Prefer native m4a (AAC 128k) — zero FFmpeg CPU transcoding on Render Free!
         "-f",
         "bestaudio[ext=m4a][filesize<45M]/bestaudio[ext=m4a]/bestaudio[filesize<45M]/bestaudio",
         "-o",
         str(out_dir / "%(title).80s.%(ext)s"),
     ]
-    if player_clients:
-        cmd.extend(["--extractor-args", f"youtube:player_client={player_clients}"])
-    if use_cookies and COOKIE_FILE_PATH:
+    if COOKIE_FILE_PATH:
         cmd.extend(["--cookies", COOKIE_FILE_PATH])
     cmd.append(url)
 
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        return False, f"timeout after {timeout_sec}s"
+    code, err = run_process_safely(cmd, timeout_sec=40, env=env)
+    if code != 0:
+        print(f"[yt-dlp] failed (code={code}): {err[-450:]}")
+        return None, err
 
-    if res.returncode == 0:
-        return True, ""
+    f = pick_output_file(out_dir)
+    if not f:
+        return None, "no output file"
 
-    err = (res.stderr or res.stdout or "").strip()
-    print(f"[yt-dlp] strategy(cookies={use_cookies}, clients={player_clients}) failed: {err[-450:]}")
-    return False, err
+    if f.suffix.lower() not in (".m4a", ".mp3"):
+        out_mp3 = f.with_suffix(".mp3")
+        conv_code, _ = run_process_safely(
+            ["ffmpeg", "-y", "-i", str(f), "-vn", "-b:a", "128k", str(out_mp3)],
+            timeout_sec=20,
+            env=env,
+        )
+        if conv_code == 0 and out_mp3.is_file():
+            f.unlink(missing_ok=True)
+            f = out_mp3
 
-
-def convert_to_mp3_if_needed(file_path: Path) -> Path:
-    """Native .m4a and .mp3 play directly in Telegram; convert .webm/.opus to .mp3."""
-    if file_path.suffix.lower() in (".m4a", ".mp3"):
-        return file_path
-    out_mp3 = file_path.with_suffix(".mp3")
-    res = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(file_path), "-vn", "-b:a", "128k", str(out_mp3)],
-        capture_output=True,
-        text=True,
-        timeout=25,
-    )
-    if res.returncode == 0 and out_mp3.is_file():
-        file_path.unlink(missing_ok=True)
-        return out_mp3
-    return file_path
-
-
-def download_studio_audio(url: str, out_dir: Path) -> tuple[Path | None, str, list[str]]:
-    strategies = []
-    if COOKIE_FILE_PATH:
-        strategies.append((True, None, 42))
-        strategies.append((True, "tv,web_embedded,mweb", 35))
-    else:
-        strategies.append((False, "mweb,tv_simply,web_embedded", 35))
-        strategies.append((False, "android_vr", 25))
-
-    errors = []
-    for use_cookies, clients, timeout_sec in strategies:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ok, err = run_audio_strategy(url, out_dir, use_cookies=use_cookies, player_clients=clients, timeout_sec=timeout_sec)
-        if ok:
-            f = pick_output_file(out_dir)
-            if f:
-                f = convert_to_mp3_if_needed(f)
-                return f, "", errors
-        short = [ln.strip() for ln in err.splitlines() if ln.strip()]
-        errors.append(f"c={use_cookies}/{clients or 'default'}: {(short[-1] if short else err)[:140]}")
-    return None, (errors[0] if errors else "unknown"), errors
+    return f, ""
 
 
 def classify_error(err_text: str) -> str:
@@ -323,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {
                 "ok": True,
                 "engine": "yt-dlp+bgutil-pot+deno",
-                "version": "studio-2.1",
+                "version": "studio-2.2",
                 "startTime": str(START_TIME_MS),
                 "pot_ok": pot_healthy(),
                 "cookies_loaded": bool(COOKIE_FILE_PATH),
@@ -377,13 +356,21 @@ class Handler(BaseHTTPRequestHandler):
 
         token = secrets.token_urlsafe(18)
         out_dir = TMP_ROOT / f"dl_{token}"
-        out_file, err_text, all_errors = download_studio_audio(url, out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        acquired = DOWNLOAD_SEM.acquire(timeout=20)
+        if not acquired:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            return self.send_json(200, {"status": "error", "error": {"code": "server busy, retry"}})
+
+        try:
+            out_file, err_text = run_audio_download(url, out_dir)
+        finally:
+            DOWNLOAD_SEM.release()
+
         if not out_file:
             shutil.rmtree(out_dir, ignore_errors=True)
-            return self.send_json(200, {
-                "status": "error",
-                "error": {"code": classify_error(err_text), "details": all_errors},
-            })
+            return self.send_json(200, {"status": "error", "error": {"code": classify_error(err_text)}})
 
         size = out_file.stat().st_size
         if size > MAX_BYTES:
@@ -418,5 +405,5 @@ if __name__ == "__main__":
     start_pot_server()
     threading.Thread(target=cleanup_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[server] Studio audio backend v2.0 listening on 0.0.0.0:{PORT}")
+    print(f"[server] Studio audio backend v2.2 listening on 0.0.0.0:{PORT}")
     server.serve_forever()
